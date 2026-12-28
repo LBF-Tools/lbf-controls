@@ -22,17 +22,22 @@ pub struct Device {
 
 pub struct Session {
     pub pid: u32,
+    /// Windows' own sounds: always on the default device.
+    pub system: bool,
     pub name: String,
     pub volume: f32,
     pub muted: bool,
-    volume_ctl: ISimpleAudioVolume,
+    /// One per audio session of the app (it may play on several devices).
+    volume_ctls: Vec<ISimpleAudioVolume>,
 }
 
 impl Session {
     pub fn set_volume(&self, v: f32) {
         // SAFETY: COM call on a live interface.
         unsafe {
-            let _ = self.volume_ctl.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+            for c in &self.volume_ctls {
+                let _ = c.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+            }
         }
     }
 }
@@ -154,14 +159,29 @@ fn process_name(pid: u32) -> String {
     }
 }
 
-/// Audio sessions on the default output (one per app; same-app sessions merged).
+/// Audio sessions on every output, the default one first (one entry per app; its sessions are merged).
 pub fn sessions(system_sounds_label: &str) -> Vec<Session> {
     let mut out: Vec<Session> = Vec::new();
-    let Some(dev) = default_render() else { return out };
+    let Some(default) = default_render() else { return out };
+    let default_id = device_id(&default);
+    add_sessions(&default, true, system_sounds_label, &mut out);
+    // SAFETY: COM enumeration.
+    unsafe {
+        if let Some(col) = enumerator().and_then(|e| e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()) {
+            for d in (0..col.GetCount().unwrap_or(0)).filter_map(|i| col.Item(i).ok()).filter(|d| device_id(d) != default_id) {
+                add_sessions(&d, false, system_sounds_label, &mut out);
+            }
+        }
+    }
+    out.sort_by(|a, b| lbf_text::natural_cmp(&a.name, &b.name));
+    out
+}
+
+fn add_sessions(dev: &IMMDevice, default: bool, system_sounds_label: &str, out: &mut Vec<Session>) {
     // SAFETY: COM calls on documented interfaces.
     unsafe {
-        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return out };
-        let Ok(en) = mgr.GetSessionEnumerator() else { return out };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+        let Ok(en) = mgr.GetSessionEnumerator() else { return };
         let n = en.GetCount().unwrap_or(0);
         for i in 0..n {
             let Ok(ctl) = en.GetSession(i) else { continue };
@@ -171,22 +191,25 @@ pub fn sessions(system_sounds_label: &str) -> Vec<Session> {
             }
             let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
             let pid = ctl2.GetProcessId().unwrap_or(0);
-            if out.iter().any(|s| s.pid == pid) {
+            let system = ctl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
+            if system && !default {
+                continue; // every device has one; only the default's is heard
+            }
+            if let Some(s) = out.iter_mut().find(|s| s.pid == pid) {
+                s.volume_ctls.push(vol);
                 continue;
             }
-            let system = ctl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
             let name = if system { system_sounds_label.to_string() } else { process_name(pid) };
             out.push(Session {
                 pid,
+                system,
                 name,
                 volume: vol.GetMasterVolume().unwrap_or(1.0),
                 muted: vol.GetMute().map(|b| b.as_bool()).unwrap_or(false),
-                volume_ctl: vol,
+                volume_ctls: vec![vol],
             });
         }
     }
-    out.sort_by(|a, b| lbf_text::natural_cmp(&a.name, &b.name));
-    out
 }
 
 // ---- default device switching (undocumented IPolicyConfig) ------------------
@@ -229,3 +252,152 @@ mod policy {
     }
 }
 pub use policy::set_default_output;
+
+// ---- per-app output (undocumented Windows.Media.Internal.AudioPolicyConfig) --
+
+/// What Settings → Sound → Volume mixer uses for "Output device" of an app. Windows remembers the choice per program.
+/// Isolated and feature-detected like the default-device switch: [`routing::available`] is false if it disappears.
+pub mod routing {
+    #![allow(non_snake_case)]
+    use std::ffi::c_void;
+    use windows::Win32::Media::Audio::{ERole, eConsole, eMultimedia, eRender};
+    use windows::Win32::System::WinRT::RoGetActivationFactory;
+    use windows::core::{HRESULT, HSTRING};
+    use windows_core::IUnknown;
+
+    /// Both known versions of the interface share one layout: three IInspectable methods, 19 we do not use, then ours.
+    macro_rules! policy_factory {
+        ($name:ident, $iid:literal) => {
+            #[windows_core::interface($iid)]
+            unsafe trait $name: IUnknown {
+                unsafe fn GetIids(&self) -> HRESULT;
+                unsafe fn GetRuntimeClassName(&self) -> HRESULT;
+                unsafe fn GetTrustLevel(&self) -> HRESULT;
+                unsafe fn add_CtxVolumeChange(&self) -> HRESULT;
+                unsafe fn remove_CtxVolumeChanged(&self) -> HRESULT;
+                unsafe fn add_RingerVibrateStateChanged(&self) -> HRESULT;
+                unsafe fn remove_RingerVibrateStateChange(&self) -> HRESULT;
+                unsafe fn SetVolumeGroupGainForId(&self) -> HRESULT;
+                unsafe fn GetVolumeGroupGainForId(&self) -> HRESULT;
+                unsafe fn GetActiveVolumeGroupForEndpointId(&self) -> HRESULT;
+                unsafe fn GetVolumeGroupsForEndpoint(&self) -> HRESULT;
+                unsafe fn GetCurrentVolumeContext(&self) -> HRESULT;
+                unsafe fn SetVolumeGroupMuteForId(&self) -> HRESULT;
+                unsafe fn GetVolumeGroupMuteForId(&self) -> HRESULT;
+                unsafe fn SetRingerVibrateState(&self) -> HRESULT;
+                unsafe fn GetRingerVibrateState(&self) -> HRESULT;
+                unsafe fn SetPreferredChatApplication(&self) -> HRESULT;
+                unsafe fn ResetPreferredChatApplication(&self) -> HRESULT;
+                unsafe fn GetPreferredChatApplication(&self) -> HRESULT;
+                unsafe fn GetCurrentChatApplications(&self) -> HRESULT;
+                unsafe fn add_ChatContextChanged(&self) -> HRESULT;
+                unsafe fn remove_ChatContextChanged(&self) -> HRESULT;
+                unsafe fn SetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: i32, role: i32, id: *mut c_void) -> HRESULT;
+                unsafe fn GetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: i32, role: i32, id: *mut *mut c_void) -> HRESULT;
+            }
+        };
+    }
+    policy_factory!(IPolicyFactory, "ab3d4648-e242-459f-b02f-541c70306324");
+    policy_factory!(IPolicyFactoryOld, "2a59116d-6c4f-45e0-a74f-707e3fef9258");
+
+    enum Factory {
+        New(IPolicyFactory),
+        Old(IPolicyFactoryOld),
+    }
+
+    fn factory() -> Option<Factory> {
+        let class = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+        // SAFETY: activation by class name; an unknown interface id is refused by the class, not misread.
+        unsafe {
+            RoGetActivationFactory::<IPolicyFactory>(&class)
+                .map(Factory::New)
+                .or_else(|_| RoGetActivationFactory::<IPolicyFactoryOld>(&class).map(Factory::Old))
+                .ok()
+        }
+    }
+
+    const PREFIX: &str = r"\\?\SWD#MMDEVAPI#";
+    const RENDER: &str = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+    fn pack(device_id: &str) -> String {
+        format!("{PREFIX}{device_id}{RENDER}")
+    }
+
+    fn unpack(s: &str) -> &str {
+        let s = s.strip_prefix(PREFIX).unwrap_or(s);
+        s.strip_suffix(RENDER).unwrap_or(s)
+    }
+
+    /// The devices chosen for the programs of these processes (None: the default device), or None when this Windows
+    /// cannot route apps. Takes over 10 ms: call it from a worker thread.
+    pub fn outputs_of(pids: &[u32]) -> Option<Vec<Option<String>>> {
+        let f = factory()?;
+        Some(pids.iter().map(|p| output_of(&f, *p)).collect())
+    }
+
+    fn output_of(f: &Factory, pid: u32) -> Option<String> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: on success the callee hands us an HSTRING, which `HSTRING` owns and frees.
+        unsafe {
+            let hr = match f {
+                Factory::New(f) => f.GetPersistedDefaultAudioEndpoint(pid, eRender.0, eMultimedia.0, &mut raw),
+                Factory::Old(f) => f.GetPersistedDefaultAudioEndpoint(pid, eRender.0, eMultimedia.0, &mut raw),
+            };
+            let s: HSTRING = std::mem::transmute(raw);
+            let s = s.to_string_lossy();
+            (hr.is_ok() && !s.is_empty()).then(|| unpack(&s).to_string())
+        }
+    }
+
+    /// Sends the sound of the program of process `pid` to a device; None: back to the default device.
+    pub fn set_output(pid: u32, device_id: Option<&str>) -> bool {
+        let Some(f) = factory() else { return false };
+        let id = device_id.map(|d| HSTRING::from(pack(d))).unwrap_or_default();
+        // SAFETY: the HSTRING outlives the calls, which only borrow it (an empty one is null).
+        unsafe {
+            let raw: *mut c_void = std::mem::transmute_copy(&id);
+            let set = |role: ERole| match &f {
+                Factory::New(f) => f.SetPersistedDefaultAudioEndpoint(pid, eRender.0, role.0, raw),
+                Factory::Old(f) => f.SetPersistedDefaultAudioEndpoint(pid, eRender.0, role.0, raw),
+            };
+            [eMultimedia, eConsole].into_iter().all(|r| set(r).is_ok())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn device_ids_round_trip() {
+            let id = "{0.0.0.00000000}.{6a4f0b6e-0000-0000-0000-000000000000}";
+            assert_eq!(unpack(&pack(id)), id);
+            assert_eq!(unpack(id), id);
+        }
+
+        /// Reads only: a program nobody routed plays on the default device.
+        #[test]
+        fn reads_own_route() {
+            let _c = lbf_win::com::ComGuard::sta();
+            if let Some(v) = outputs_of(&[std::process::id()]) {
+                assert_eq!(v, [None]);
+            }
+        }
+
+        /// Routes this test program (nothing else) to a real device and back:
+        /// `cargo test -p lbf-controls routes_itself -- --ignored`
+        #[test]
+        #[ignore = "writes a per-program Windows setting (for this test program)"]
+        fn routes_itself_and_back() {
+            let _c = lbf_win::com::ComGuard::sta();
+            let me = std::process::id();
+            let dev = crate::audio::output_devices().pop().expect("an output device");
+            let set = set_output(me, Some(&dev.id));
+            let got = outputs_of(&[me]).unwrap().remove(0);
+            let reset = set_output(me, None);
+            assert!(set && reset);
+            assert_eq!(got.map(|s| s.to_lowercase()), Some(dev.id.to_lowercase()));
+            assert_eq!(outputs_of(&[me]).unwrap(), [None]);
+        }
+    }
+}

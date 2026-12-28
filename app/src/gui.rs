@@ -18,6 +18,7 @@ use lbf_ui::{Ctl, Flow, Handler, Win};
 use lbf_win::registry::{HKEY_CURRENT_USER, RegKey};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 const ID_VOL_LABEL: u16 = 100;
 const ID_VOL: u16 = 101;
@@ -31,10 +32,16 @@ const ID_APP_SLIDER_BASE: u16 = 2000;
 const ID_APP_LABEL_BASE: u16 = 3000;
 const ID_MON_SLIDER_BASE: u16 = 4000;
 const ID_MON_LABEL_BASE: u16 = 5000;
+const ID_APP_OUTPUT_BASE: u16 = 6000;
+/// "Default device" in the output menu of an app; the devices follow.
+const MENU_ROUTE_BASE: u16 = 1000;
 
 const MSG_TRAY: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_INIT: u32 = lbf_ui::WM_TOOL + 2;
 const MSG_MONITORS: u32 = lbf_ui::WM_TOOL + 3;
+const MSG_ROUTES: u32 = lbf_ui::WM_TOOL + 4;
+/// Per process: the device chosen for it. None: this Windows cannot route apps.
+type Routes = Option<Vec<(u32, Option<String>)>>;
 const TIMER_BRIGHTNESS: usize = 1;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LBF Controls";
@@ -101,12 +108,27 @@ struct Fixed {
     status: Ctl,
 }
 
+/// One app in the flyout.
+struct AppRow {
+    session: Session,
+    label: Ctl,
+    slider: Ctl,
+    /// Chooses the app's output device; only with several devices.
+    output: Option<Ctl>,
+    /// The device chosen for the app (None: the default one).
+    route: Option<String>,
+}
+
 struct App {
     paths: AppPaths,
     common: CommonSettings,
     fixed: Option<Fixed>,
     devices: Vec<(Device, Ctl)>,
-    sessions: Vec<(Session, Ctl, Ctl)>,
+    sessions: Vec<AppRow>,
+    /// Cleared when Windows turns out not to support per-app outputs.
+    can_route: bool,
+    /// The symbol on the output buttons (shared; made again when the theme or the screen's scale changes).
+    output_icon: Option<(HICON, u32, u32)>,
     monitors: Vec<(Monitor, Ctl, Ctl)>,
     /// Brightness changes waiting to be sent (DDC/CI is slow; coalesced by a timer).
     pending_brightness: Vec<(usize, u32)>,
@@ -129,6 +151,8 @@ pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
         fixed: None,
         devices: vec![],
         sessions: vec![],
+        can_route: true,
+        output_icon: None,
         monitors: vec![],
         pending_brightness: vec![],
         tray: None,
@@ -189,9 +213,12 @@ impl App {
         for (_, c) in self.devices.drain(..) {
             c.destroy();
         }
-        for (_, l, s) in self.sessions.drain(..) {
-            l.destroy();
-            s.destroy();
+        for r in self.sessions.drain(..) {
+            r.label.destroy();
+            r.slider.destroy();
+            if let Some(b) = r.output {
+                b.destroy();
+            }
         }
         if let Some((v, m)) = audio::master() {
             let f = self.fixed();
@@ -199,21 +226,117 @@ impl App {
             f.mute.set_checked(m);
             f.vol_label.set_text(&format!("{}  {}%", tr("volume"), num(pct(v))));
         }
-        for (i, d) in audio::output_devices().into_iter().enumerate() {
+        let mut devices = audio::output_devices();
+        if self.dry {
+            // A second device, so that the per-app choice can be looked at on any PC.
+            devices.push(Device { id: "dry".into(), name: "Test output".into(), is_default: false });
+        }
+        for (i, d) in devices.into_iter().enumerate() {
             let label = if d.is_default { format!("● {}", d.name) } else { format!("○ {}", d.name) };
             let c = Ctl::button(w, ID_DEVICE_BASE + i as u16, &label);
             self.devices.push((d, c));
         }
+        // One device: nothing to choose.
+        let icon = if self.can_route && self.devices.len() > 1 { self.output_icon(w) } else { None };
         for (i, s) in audio::sessions(&tr("system-sounds")).into_iter().enumerate() {
             let name = if s.muted { format!("🔇 {}", s.name) } else { s.name.clone() };
-            let l = Ctl::label(w, ID_APP_LABEL_BASE + i as u16, &lbf_i18n::ltr(&name));
-            let sl = Ctl::slider(w, ID_APP_SLIDER_BASE + i as u16, 0, 100);
-            sl.set_slider(pct(s.volume));
-            self.sessions.push((s, l, sl));
+            let label = Ctl::label(w, ID_APP_LABEL_BASE + i as u16, &lbf_i18n::ltr(&name));
+            let slider = Ctl::slider(w, ID_APP_SLIDER_BASE + i as u16, 0, 100);
+            slider.set_slider(pct(s.volume));
+            let output = icon.filter(|_| !s.system).map(|icon| {
+                let b = Ctl::button(w, ID_APP_OUTPUT_BASE + i as u16, "");
+                lbf_ui::icons::set_icon(b.0, icon, &self.route_label(&s.name, None));
+                b
+            });
+            self.sessions.push(AppRow { session: s, label, slider, output, route: None });
         }
+        self.refresh_routes(w);
         if let Some(t) = &self.tray {
             t.update(None, Some(&self.tray_tip()));
         }
+    }
+
+    /// What a screen reader says for an app's output button.
+    fn route_label(&self, app: &str, route: Option<&str>) -> String {
+        let device = match route {
+            // A chosen device may be unplugged: Windows uses the default one until it is back.
+            Some(id) => self.devices.iter().find(|(d, _)| d.id.eq_ignore_ascii_case(id)).map(|(d, _)| d.name.clone()).unwrap_or_else(|| tr("route-missing")),
+            None => tr("route-default"),
+        };
+        tr_args("route-button", &[("app", Arg::from(app.to_string())), ("device", Arg::from(device))])
+    }
+
+    /// Asks on a worker thread which apps play on a device of their own (too slow to wait for before showing).
+    fn refresh_routes(&self, w: Win) {
+        let pids: Vec<u32> = self.sessions.iter().filter(|r| r.output.is_some()).map(|r| r.session.pid).collect();
+        if pids.is_empty() {
+            return;
+        }
+        let ui = w.handle();
+        std::thread::spawn(move || {
+            let _com = lbf_win::com::ComGuard::mta();
+            let routes: Routes = audio::routing::outputs_of(&pids).map(|v| pids.into_iter().zip(v).collect());
+            ui.post(MSG_ROUTES, routes);
+        });
+    }
+
+    fn set_routes(&mut self, w: Win, routes: Routes) {
+        let Some(routes) = routes else {
+            self.can_route = false;
+            self.refresh_audio(w);
+            self.relayout(w);
+            return;
+        };
+        let Some((icon, _, _)) = self.output_icon else { return };
+        for (pid, route) in routes {
+            let Some(i) = self.sessions.iter().position(|r| r.session.pid == pid) else { continue };
+            if self.sessions[i].route == route {
+                continue;
+            }
+            let name = self.route_label(&self.sessions[i].session.name, route.as_deref());
+            let r = &mut self.sessions[i];
+            r.label.set_color(route.is_some().then_some(TextColor::Accent));
+            if let Some(b) = &r.output {
+                lbf_ui::icons::set_icon(b.0, icon, &name);
+            }
+            r.route = route;
+        }
+        w.invalidate();
+    }
+
+    fn output_icon(&mut self, w: Win) -> Option<HICON> {
+        let fg = lbf_ui::theme::palette().fg;
+        let key = (w.dpi(), fg.0);
+        if let Some((icon, dpi, color)) = self.output_icon {
+            if (dpi, color) == key {
+                return Some(icon);
+            }
+            // SAFETY: our icon; the buttons that showed it are gone (rows are rebuilt before this is called).
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+        self.output_icon = lbf_ui::icons::symbol_icon("🔈", w.s(16), fg, Default::default()).map(|i| (i, key.0, key.1));
+        self.output_icon.map(|(i, _, _)| i)
+    }
+
+    /// The menu of one app's output button: the default device, or one of the others.
+    fn choose_output(&mut self, w: Win, row: usize) {
+        let Some(r) = self.sessions.get(row) else { return };
+        let (pid, route) = (r.session.pid, r.route.clone());
+        let check = |b: bool, s: &str| if b { format!("✓ {s}") } else { s.to_string() };
+        let mut items: Vec<(u16, String)> = vec![(MENU_ROUTE_BASE, check(route.is_none(), &tr("route-default")))];
+        for (i, (d, _)) in self.devices.iter().enumerate() {
+            let chosen = route.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&d.id));
+            items.push((MENU_ROUTE_BASE + 1 + i as u16, check(chosen, &d.name)));
+        }
+        let refs: Vec<tray::MenuItem> = items.iter().map(|(id, s)| Some((*id, s.as_str()))).collect();
+        let Some(choice) = tray::popup_menu(w.hwnd, &refs) else { return };
+        let device = (choice as usize).checked_sub(MENU_ROUTE_BASE as usize + 1).and_then(|i| self.devices.get(i)).map(|(d, _)| d.id.clone());
+        let failed = !self.dry && !audio::routing::set_output(pid, device.as_deref());
+        self.refresh_audio(w);
+        self.relayout(w);
+        self.fixed().status.set_text(&if failed { tr("route-failed") } else { String::new() });
     }
 
     /// Reads monitors on a worker thread (DDC/CI can take ~50 ms per display).
@@ -294,9 +417,14 @@ impl App {
         f.place(&fx.apps_label, full, lh);
         f.newline();
         let name_w = full * 45 / 100;
-        for (_, l, s) in &self.sessions {
-            f.place(l, name_w, lh);
-            f.place(s, full - name_w - f.gap, lh);
+        // The sliders end at one line, whether or not a row has an output button.
+        let button_w = if self.sessions.iter().any(|r| r.output.is_some()) { f.s(30) + f.gap } else { 0 };
+        for r in &self.sessions {
+            f.place(&r.label, name_w, lh);
+            f.place(&r.slider, full - name_w - f.gap - button_w, lh);
+            if let Some(b) = &r.output {
+                f.place(b, f.s(30), lh);
+            }
             f.newline();
         }
         f.space(4);
@@ -516,6 +644,10 @@ impl App {
                 let _ = cfg::save(&self.paths.common_file, &self.common);
                 lbf_ui::theme::init(self.common.theme);
                 w.retheme();
+                if w.is_visible() {
+                    self.refresh_audio(w);
+                    self.relayout(w);
+                }
             }
             MENU_ABOUT => {
                 let text = tr_args("about-text", &[("name", Arg::from(TOOL.name)), ("version", Arg::from(TOOL.version))]);
@@ -564,8 +696,8 @@ impl Handler for App {
             audio::set_master(pos as f32 / 100.0);
             self.fixed().vol_label.set_text(&format!("{}  {}%", tr("volume"), num(pos)));
         } else if (ID_APP_SLIDER_BASE..ID_APP_LABEL_BASE).contains(&id) {
-            if let Some((s, _, _)) = self.sessions.get((id - ID_APP_SLIDER_BASE) as usize) {
-                s.set_volume(pos as f32 / 100.0);
+            if let Some(r) = self.sessions.get((id - ID_APP_SLIDER_BASE) as usize) {
+                r.session.set_volume(pos as f32 / 100.0);
             }
         } else if (ID_MON_SLIDER_BASE..ID_MON_LABEL_BASE).contains(&id)
             && let Some((m, _, _)) = self.monitors.get((id - ID_MON_SLIDER_BASE) as usize)
@@ -581,12 +713,14 @@ impl Handler for App {
             audio::set_mute(self.fixed().mute.checked());
         } else if (ID_DEVICE_BASE..ID_APP_SLIDER_BASE).contains(&id) {
             if let Some((d, _)) = self.devices.get((id - ID_DEVICE_BASE) as usize) {
-                if !d.is_default && !audio::set_default_output(&d.id) {
+                if !self.dry && !d.is_default && !audio::set_default_output(&d.id) {
                     self.fixed().status.set_text(&tr("switch-failed"));
                 }
                 self.refresh_audio(w);
                 self.relayout(w);
             }
+        } else if id >= ID_APP_OUTPUT_BASE {
+            self.choose_output(w, (id - ID_APP_OUTPUT_BASE) as usize);
         } else if id == 2 {
             // Escape (IDCANCEL via IsDialogMessage)
             w.set_visible(false);
@@ -623,6 +757,10 @@ impl Handler for App {
                 0x007B | 0x0205 => self.tray_menu(w),
                 _ => {}
             }
+        } else if msg == MSG_ROUTES {
+            // SAFETY: MSG_ROUTES is only posted with Routes.
+            let routes = unsafe { lbf_ui::post::take::<Routes>(lparam) };
+            self.set_routes(w, routes);
         } else if msg == MSG_MONITORS {
             // SAFETY: MSG_MONITORS is only posted with Vec<Monitor>.
             let mons = unsafe { lbf_ui::post::take::<Vec<Monitor>>(lparam) };

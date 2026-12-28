@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — unreleased
+
+- Per-app output device: a speaker button per app when there are several outputs (undocumented
+  `Windows.Media.Internal.AudioPolicyConfig`, both known interface versions, feature-detected). Routes are read on a
+  worker thread, so the flyout opens as fast as before; an app with its own device is shown in the accent colour.
+- Apps playing on another output than the default one are listed too, and the volume slider covers all of an app's
+  sessions.
+- `LBF_CONTROLS_DRY=1` also adds a pretend second output.
+
 ## 0.2.0 — unreleased
 
 - Own OSD (opt-in): the volume keys are taken with RegisterHotKey (no low-level keyboard hook, nothing added to other

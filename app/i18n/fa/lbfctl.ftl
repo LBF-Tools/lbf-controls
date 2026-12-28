@@ -27,3 +27,7 @@ keys-taken = این کلیدها را برنامهٔ دیگری گرفته اس�
 no-mic = میکروفونی نیست
 osd-mic-on = میکروفون روشن
 osd-mic-off = میکروفون بی‌صدا
+route-default = دستگاه پیش‌فرض
+route-missing = دستگاهی که وصل نیست
+route-button = دستگاه خروجی { $app }: { $device }
+route-failed = تغییر دستگاه خروجی برنامه ممکن نشد.

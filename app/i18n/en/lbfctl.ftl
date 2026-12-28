@@ -27,3 +27,7 @@ keys-taken = Another program already uses: { $keys }
 no-mic = No microphone
 osd-mic-on = Microphone on
 osd-mic-off = Microphone muted
+route-default = Default device
+route-missing = a device that is not connected
+route-button = Output device of { $app }: { $device }
+route-failed = Could not change the app's output device.

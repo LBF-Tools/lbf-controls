@@ -8,7 +8,9 @@ One small native flyout instead of several tools (EarTrumpet, SoundSwitch, Twink
 
 - **Master volume** and mute for the default output.
 - **Output device switching** in one click (default for all roles).
-- **Per-app volume** for every app playing sound.
+- **Per-app volume** for every app playing sound, on any output.
+- **Per-app output:** with several outputs, the speaker button next to an app sends its sound to the one you choose
+  (music to the speakers, calls to the headset). Windows remembers it for that program.
 - **Brightness** for the built-in laptop panel (WMI) and external monitors over **DDC/CI** — no driver needed.
 - **Own volume display** (opt-in, tray menu): the volume keys change the volume in steps of 2 and show a small bar at
   the bottom of the screen instead of Windows' flyout. It never takes focus and fades out by itself.
@@ -27,8 +29,10 @@ One small native flyout instead of several tools (EarTrumpet, SoundSwitch, Twink
 
 Notes:
 - Default-device switching uses Windows' undocumented `IPolicyConfig` interface (as EarTrumpet and SoundSwitch do). If a future Windows changes it, switching shows an error and everything else keeps working.
+- Per-app outputs use the undocumented interface behind Windows' own *Volume mixer* page; where it is missing, the
+  buttons are not shown. An app may have to restart its playback before it moves.
 - External monitors must have DDC/CI enabled in their on-screen menu.
 
-Planned: on-screen display for volume keys, per-app output routing, brightness schedules, microphone mute hotkey.
+Planned: brightness schedules, device profiles.
 
 MIT License.
