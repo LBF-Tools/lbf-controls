@@ -1,0 +1,34 @@
+# LBF Controls
+
+**Volume, audio devices and monitor brightness from the tray** — part of [LBF Tools](https://github.com/LBF-Tools).
+
+[فارسی](README.fa.md)
+
+One small native flyout instead of several tools (EarTrumpet, SoundSwitch, Twinkle Tray, Monitorian):
+
+- **Master volume** and mute for the default output.
+- **Output device switching** in one click (default for all roles).
+- **Per-app volume** for every app playing sound.
+- **Brightness** for the built-in laptop panel (WMI) and external monitors over **DDC/CI** — no driver needed.
+- **Own volume display** (opt-in, tray menu): the volume keys change the volume in steps of 2 and show a small bar at
+  the bottom of the screen instead of Windows' flyout. It never takes focus and fades out by itself.
+- **Shortcuts** (opt-in): Ctrl+Alt+M microphone on/off, Ctrl+Alt+↑/↓ brightness of all monitors, Ctrl+Alt+O next
+  speaker — each with the same display. Keys can be changed in `settings.toml` (`mic_key`, `brighter_key`,
+  `darker_key`, `next_output_key`, `volume_step`, `brightness_step`); keys another program owns are named in a
+  notification.
+- Starts with Windows (optional), lives in the notification area, ~3 MB of memory.
+- English and Persian (right-to-left), light/dark theme.
+
+| Measured (release, x64) | LBF Controls | Budget |
+|---|---|---|
+| Start → flyout visible | ~43 ms | ≤ 50 ms |
+| Idle private memory | ~2.8 MB | ≤ 6 MB |
+| Program size | ~0.75 MB | ≤ 1.5 MB |
+
+Notes:
+- Default-device switching uses Windows' undocumented `IPolicyConfig` interface (as EarTrumpet and SoundSwitch do). If a future Windows changes it, switching shows an error and everything else keeps working.
+- External monitors must have DDC/CI enabled in their on-screen menu.
+
+Planned: on-screen display for volume keys, per-app output routing, brightness schedules, microphone mute hotkey.
+
+MIT License.
