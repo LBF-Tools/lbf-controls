@@ -1,39 +1,84 @@
 // SPDX-License-Identifier: MIT
 //! Monitor brightness over DDC/CI (external monitors) via the documented
 //! high-level monitor configuration API (dxva2). DDC/CI is slow (tens of ms per
-//! call), so callers run these functions on a worker thread.
+//! call), so everything runs on the thread of a [`Worker`].
 
+use lbf_ui::UiHandle;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{HANDLE, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows::core::BOOL;
+use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+use windows::core::{BOOL, PCWSTR};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
-    /// Index used to address the monitor again (`set_brightness`).
-    pub index: usize,
+    /// Which monitor this is, also after others were plugged in or out (its device path, not its place in the list).
+    pub key: String,
     pub name: String,
-    pub min: u32,
-    pub current: u32,
-    pub max: u32,
+    /// Brightness in percent of what the monitor can do.
+    pub level: u32,
 }
 
-fn physical_monitors() -> Vec<PHYSICAL_MONITOR> {
+/// Monitors count from any `min` to any `max` (0–100, 0–255, 20–80 …); people think in percent.
+fn to_percent(v: u32, min: u32, max: u32) -> u32 {
+    let (v, range) = (v.clamp(min, max) - min, (max - min).max(1));
+    ((v as u64 * 100 + range as u64 / 2) / range as u64) as u32
+}
+
+fn from_percent(p: u32, min: u32, max: u32) -> u32 {
+    min + ((p.min(100) as u64 * (max - min) as u64 + 50) / 100) as u32
+}
+
+struct Physical {
+    key: String,
+    handle: PHYSICAL_MONITOR,
+}
+
+/// The device paths of the monitors that show one part of the desktop (several when they show the same picture).
+fn device_paths(h: HMONITOR) -> Vec<String> {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut out = Vec::new();
+    // SAFETY: structures with their sizes set; the device name is NUL-terminated.
+    unsafe {
+        if !GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            return out;
+        }
+        for i in 0.. {
+            let mut d = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            if !EnumDisplayDevicesW(PCWSTR(mi.szDevice.as_ptr()), i, &mut d, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
+                break;
+            }
+            // 1: DISPLAY_DEVICE_ACTIVE — Windows also lists monitors that were connected earlier.
+            if d.StateFlags.0 & 1 != 0 {
+                out.push(lbf_win::from_wide(&d.DeviceID));
+            }
+        }
+    }
+    out
+}
+
+fn physical_monitors() -> Vec<Physical> {
     unsafe extern "system" fn cb(h: HMONITOR, _dc: HDC, _r: *mut RECT, l: LPARAM) -> BOOL {
         // SAFETY: l points to the Vec owned by `physical_monitors` during enumeration.
         unsafe {
-            let v = &mut *(l.0 as *mut Vec<PHYSICAL_MONITOR>);
+            let v = &mut *(l.0 as *mut Vec<Physical>);
             let mut n = 0u32;
             if GetNumberOfPhysicalMonitorsFromHMONITOR(h, &mut n).is_ok() && n > 0 {
                 let mut arr = vec![PHYSICAL_MONITOR::default(); n as usize];
                 if GetPhysicalMonitorsFromHMONITOR(h, &mut arr).is_ok() {
-                    v.extend(arr);
+                    let paths = device_paths(h);
+                    for (i, handle) in arr.into_iter().enumerate() {
+                        let key = paths.get(i).cloned().unwrap_or_else(|| format!("{}|{i}", paths.first().map_or("", |p| p)));
+                        v.push(Physical { key, handle });
+                    }
                 }
             }
         }
         true.into()
     }
-    let mut v: Vec<PHYSICAL_MONITOR> = Vec::new();
+    let mut v: Vec<Physical> = Vec::new();
     // SAFETY: callback only touches `v`.
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
@@ -41,35 +86,46 @@ fn physical_monitors() -> Vec<PHYSICAL_MONITOR> {
     v
 }
 
-fn close(v: &[PHYSICAL_MONITOR]) {
+fn close(v: Vec<Physical>) {
+    let handles: Vec<PHYSICAL_MONITOR> = v.into_iter().map(|p| p.handle).collect();
     // SAFETY: handles came from GetPhysicalMonitorsFromHMONITOR.
     unsafe {
-        let _ = DestroyPhysicalMonitors(v);
+        let _ = DestroyPhysicalMonitors(&handles);
     }
+}
+
+/// Minimum, current and maximum brightness. Monitors now and then miss a question, so ask twice.
+fn range(p: &Physical) -> Option<(u32, u32, u32)> {
+    (0..2).find_map(|_| {
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        // SAFETY: valid physical monitor handle.
+        let ok = unsafe { GetMonitorBrightness(HANDLE(p.handle.hPhysicalMonitor.0), &mut min, &mut cur, &mut max) } != 0;
+        (ok && max > min).then_some((min, cur, max))
+    })
 }
 
 /// Monitors that answer DDC/CI brightness queries.
-pub fn monitors() -> Vec<Monitor> {
+fn monitors() -> Vec<Monitor> {
     let phys = physical_monitors();
     let mut out = Vec::new();
-    for (index, p) in phys.iter().enumerate() {
-        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-        // SAFETY: valid physical monitor handle.
-        if unsafe { GetMonitorBrightness(HANDLE(p.hPhysicalMonitor.0), &mut min, &mut cur, &mut max) } != 0 && max > min {
-            let desc = p.szPhysicalMonitorDescription; // copy out of the packed struct
-            out.push(Monitor { index, name: lbf_win::from_wide(&desc), min, current: cur, max });
+    for p in &phys {
+        if let Some((min, cur, max)) = range(p) {
+            let desc = p.handle.szPhysicalMonitorDescription; // copy out of the packed struct
+            out.push(Monitor { key: p.key.clone(), name: lbf_win::from_wide(&desc), level: to_percent(cur, min, max) });
         }
     }
-    close(&phys);
+    close(phys);
     out
 }
 
-/// Sets brightness (in the monitor's own min..max range).
-pub fn set_brightness(index: usize, value: u32) -> bool {
+fn set_brightness(key: &str, percent: u32) -> bool {
     let phys = physical_monitors();
-    // SAFETY: valid physical monitor handle.
-    let ok = phys.get(index).is_some_and(|p| unsafe { SetMonitorBrightness(HANDLE(p.hPhysicalMonitor.0), value) } != 0);
-    close(&phys);
+    let ok = phys.iter().find(|p| p.key == key).is_some_and(|p| {
+        let Some((min, _, max)) = range(p) else { return false };
+        // SAFETY: valid physical monitor handle.
+        (0..2).any(|_| unsafe { SetMonitorBrightness(HANDLE(p.handle.hPhysicalMonitor.0), from_percent(percent, min, max)) } != 0)
+    });
+    close(phys);
     ok
 }
 
@@ -171,20 +227,153 @@ mod wmi {
     }
 }
 
-/// Index used for the built-in panel in [`Monitor::index`].
-pub const BUILT_IN: usize = usize::MAX;
+/// [`Monitor::key`] of the built-in panel.
+const BUILT_IN: &str = "built-in";
 
 /// All controllable displays: the built-in panel (WMI) and DDC/CI monitors.
-pub fn all_monitors(builtin_name: &str) -> Vec<Monitor> {
+fn all_monitors(builtin_name: &str) -> Vec<Monitor> {
     let mut v = Vec::new();
     if let Some(b) = wmi::brightness() {
-        v.push(Monitor { index: BUILT_IN, name: builtin_name.to_string(), min: 0, current: b, max: 100 });
+        v.push(Monitor { key: BUILT_IN.into(), name: builtin_name.to_string(), level: b.min(100) });
     }
     v.extend(monitors());
+    number_twins(&mut v);
     v
 }
 
-/// Sets brightness for an entry returned by [`all_monitors`].
-pub fn set(index: usize, value: u32) -> bool {
-    if index == BUILT_IN { wmi::set_brightness(value) } else { set_brightness(index, value) }
+/// Windows calls most monitors "Generic PnP Monitor": two of them get numbers.
+fn number_twins(v: &mut [Monitor]) {
+    let names: Vec<String> = v.iter().map(|m| m.name.clone()).collect();
+    for (i, m) in v.iter_mut().enumerate() {
+        if names.iter().filter(|n| **n == names[i]).count() > 1 {
+            m.name = format!("{} {}", names[i], names[..=i].iter().filter(|n| **n == names[i]).count());
+        }
+    }
+}
+
+// ---- the thread that talks to the monitors -----------------------------------
+
+enum Job {
+    Read(u64),
+    Set(String, u32),
+}
+
+/// Brightness in percent for some monitors.
+type Values = Vec<(String, u32)>;
+
+/// The answer to [`Worker::read`]: the number it was asked with, and the monitors.
+pub type Reading = (u64, Vec<Monitor>);
+
+/// One thread for all monitors: two that write at the same time could finish in the wrong order.
+pub struct Worker {
+    tx: Sender<Job>,
+}
+
+impl Worker {
+    /// `msg_read` arrives with a [`Reading`], `msg_failed` when a monitor did not take a value.
+    pub fn start(ui: UiHandle, msg_read: u32, msg_failed: u32, builtin_name: String) -> Worker {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _com = lbf_win::com::ComGuard::mta();
+            while let Some((sets, read)) = next_jobs(&rx) {
+                for (key, percent) in sets {
+                    let ok = if key == BUILT_IN { wmi::set_brightness(percent) } else { set_brightness(&key, percent) };
+                    if !ok {
+                        ui.signal(msg_failed, 0);
+                    }
+                }
+                if let Some(n) = read {
+                    let reading: Reading = (n, all_monitors(&builtin_name));
+                    ui.post(msg_read, reading);
+                }
+            }
+        });
+        Worker { tx }
+    }
+
+    pub fn read(&self, n: u64) {
+        let _ = self.tx.send(Job::Read(n));
+    }
+
+    pub fn set(&self, key: &str, percent: u32) {
+        let _ = self.tx.send(Job::Set(key.to_string(), percent));
+    }
+}
+
+/// Waits for work and takes all there is: of several values for one monitor only the last counts, and reading comes after
+/// writing. None: the program ends.
+fn next_jobs(rx: &Receiver<Job>) -> Option<(Values, Option<u64>)> {
+    let first = rx.recv().ok()?;
+    if matches!(first, Job::Set(..)) {
+        // A slider sends many values.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    let mut sets = Values::new();
+    let mut read = None;
+    for j in std::iter::once(first).chain(rx.try_iter()) {
+        match j {
+            Job::Read(n) => read = Some(n),
+            Job::Set(key, v) => {
+                sets.retain(|(k, _)| *k != key);
+                sets.push((key, v));
+            }
+        }
+    }
+    Some((sets, read))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_of_any_range() {
+        for (min, max) in [(0, 100), (0, 255), (20, 220), (0, 65535)] {
+            for p in 0..=100 {
+                assert_eq!(to_percent(from_percent(p, min, max), min, max), p, "{p} % of {min}..{max}");
+            }
+        }
+        assert_eq!(from_percent(50, 0, 100), 50);
+        assert_eq!(from_percent(50, 0, 255), 128);
+        // Nonsense from the monitor: a value outside of its own range.
+        assert_eq!(to_percent(300, 0, 255), 100);
+        assert_eq!(to_percent(3, 10, 20), 0);
+    }
+
+    #[test]
+    fn last_value_wins_and_reading_comes_last() {
+        let (tx, rx) = channel();
+        for j in [Job::Set("a".into(), 10), Job::Set("b".into(), 5), Job::Read(1), Job::Set("a".into(), 80), Job::Read(2)] {
+            tx.send(j).unwrap();
+        }
+        assert_eq!(next_jobs(&rx), Some((vec![("b".into(), 5), ("a".into(), 80)], Some(2))));
+        drop(tx);
+        assert_eq!(next_jobs(&rx), None);
+    }
+
+    #[test]
+    fn equal_names_get_numbers() {
+        let m = |n: &str| Monitor { key: String::new(), name: n.into(), level: 0 };
+        let mut v = vec![m("Generic"), m("Dell"), m("Generic")];
+        number_twins(&mut v);
+        assert_eq!(v.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Generic 1", "Dell", "Generic 2"]);
+    }
+
+    /// Reads only: every display has a key of its own, and the same one each time.
+    #[test]
+    fn keys_are_unique_and_stable() {
+        let keys = || {
+            let p = physical_monitors();
+            let k: Vec<String> = p.iter().map(|p| p.key.clone()).collect();
+            close(p);
+            k
+        };
+        let k = keys();
+        assert_eq!(k, keys());
+        let mut u = k.clone();
+        u.sort();
+        u.dedup();
+        assert_eq!(u.len(), k.len());
+        assert!(k.iter().all(|k| !k.is_empty()));
+    }
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Tray icon + flyout with volume, output devices, per-app volume and brightness.
 
-use crate::audio::{self, Device, Session};
-use crate::display::{self, Monitor};
+use crate::audio::{self, Device, Master, Mic, Session};
+use crate::display::{Monitor, Reading, Worker};
 use crate::osd::{self, Kind};
 use crate::{TOOL, WINDOW_CLASS};
 use lbf_core::{AppPaths, CommonSettings, ThemePref, settings as cfg};
@@ -17,8 +17,10 @@ use lbf_ui::window::{self, WindowSpec};
 use lbf_ui::{Ctl, Flow, Handler, Win};
 use lbf_win::registry::{HKEY_CURRENT_USER, RegKey};
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GUITHREADINFO, GetGUIThreadInfo, HICON, WM_DISPLAYCHANGE};
 
 const ID_VOL_LABEL: u16 = 100;
 const ID_VOL: u16 = 101;
@@ -40,9 +42,13 @@ const MSG_TRAY: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_INIT: u32 = lbf_ui::WM_TOOL + 2;
 const MSG_MONITORS: u32 = lbf_ui::WM_TOOL + 3;
 const MSG_ROUTES: u32 = lbf_ui::WM_TOOL + 4;
+const MSG_BRIGHT_FAILED: u32 = lbf_ui::WM_TOOL + 5;
 /// Per process: the device chosen for it. None: this Windows cannot route apps.
 type Routes = Option<Vec<(u32, Option<String>)>>;
-const TIMER_BRIGHTNESS: usize = 1;
+/// While the flyout is open: follows devices, apps and volumes that change elsewhere.
+const TIMER_WATCH: usize = 1;
+/// The brightness may have been changed elsewhere since it was read (keys of the laptop, buttons of the monitor).
+const BRIGHTNESS_KNOWN_FOR: Duration = Duration::from_secs(5);
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LBF Controls";
 
@@ -123,6 +129,10 @@ struct App {
     paths: AppPaths,
     common: CommonSettings,
     fixed: Option<Fixed>,
+    /// The output the volume slider shows. It is not simply "the default one": that may have changed a moment ago.
+    master: Option<Master>,
+    /// What the rows were made from ([`audio::list_key`]).
+    audio_key: Vec<String>,
     devices: Vec<(Device, Ctl)>,
     sessions: Vec<AppRow>,
     /// Cleared when Windows turns out not to support per-app outputs.
@@ -130,9 +140,18 @@ struct App {
     /// The symbol on the output buttons (shared; made again when the theme or the screen's scale changes).
     output_icon: Option<(HICON, u32, u32)>,
     monitors: Vec<(Monitor, Ctl, Ctl)>,
-    /// Brightness changes waiting to be sent (DDC/CI is slow; coalesced by a timer).
-    pending_brightness: Vec<(usize, u32)>,
+    /// Talks to the monitors; started when first needed.
+    worker: Option<Worker>,
+    /// Goes up with every reading asked for and every value sent: an answer with an older number shows old levels.
+    bright_seq: u64,
+    monitors_read: Option<Instant>,
+    /// The work area of the screen the flyout was opened on.
+    area: Rect,
+    rows: Rows,
+    /// When clicking somewhere else closed the flyout.
+    hidden_at: Option<Instant>,
     tray: Option<TrayIcon>,
+    tip_at: Instant,
     taskbar_created: u32,
     exiting: bool,
     show_on_start: bool,
@@ -140,8 +159,8 @@ struct App {
     /// `LBF_CONTROLS_DRY=1`: keys and the display work, nothing is changed (tests).
     dry: bool,
     dry_state: (u32, bool, bool),
-    /// A brightness step waiting for the monitor list.
-    pending_bright: Option<i32>,
+    /// Brightness steps waiting for the monitor list.
+    pending_bright: i32,
 }
 
 pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
@@ -149,20 +168,28 @@ pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
         paths,
         common,
         fixed: None,
+        master: None,
+        audio_key: vec![],
         devices: vec![],
         sessions: vec![],
         can_route: true,
         output_icon: None,
         monitors: vec![],
-        pending_brightness: vec![],
+        worker: None,
+        bright_seq: 0,
+        monitors_read: None,
+        area: Rect::default(),
+        rows: rows_for(0, 0, 0),
+        hidden_at: None,
         tray: None,
+        tip_at: Instant::now(),
         taskbar_created: tray::taskbar_created_message(),
         exiting: false,
         show_on_start: !background,
         settings: Settings::default(),
         dry: std::env::var("LBF_CONTROLS_DRY").is_ok_and(|v| v == "1"),
         dry_state: (50, false, false),
-        pending_bright: None,
+        pending_bright: 0,
     };
     let spec = WindowSpec {
         class: WINDOW_CLASS.into(),
@@ -182,7 +209,7 @@ pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
 
 /// One volume-key step: lands on multiples of the step, like Windows (37 → 39 → 41… would look odd).
 fn step_volume(cur: u32, delta: i32, step: u32) -> u32 {
-    let step = step.max(1) as i32;
+    let step = step.clamp(1, 100) as i32;
     let cur = cur as i32;
     let next = if delta > 0 {
         (cur / step + 1) * step
@@ -198,14 +225,79 @@ fn pct(v: f32) -> u32 {
     (v * 100.0).round() as u32
 }
 
+/// A name from Windows, from a program or a monitor, inside of our text: its brackets stay on their side, whichever
+/// direction the name has.
+fn name_text(s: &str) -> String {
+    let rtl = |c: char| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF);
+    let starts_rtl = s.chars().find(|c| c.is_alphabetic()).is_some_and(rtl);
+    if lbf_i18n::is_rtl() && starts_rtl { format!("\u{200F}\u{202B}{s}\u{202C}\u{200F}") } else { lbf_i18n::ltr(s) }
+}
+
+/// Heights of a row, of the gap below it and of a device button, in logical pixels.
+type Rows = (i32, i32, i32);
+
+fn flyout_height((row, gap, button): Rows, devices: i32, others: i32) -> i32 {
+    // Margins and the window's edge, five fixed rows, three spaces, the status with two lines.
+    24 + 16 + 5 * (row + gap) + 12 + devices * (button + gap) + others * (row + gap) + 2 * row
+}
+
+/// Many apps on a small screen: the rows move closer together, so that the brightness stays reachable.
+fn rows_for(devices: i32, others: i32, avail: i32) -> Rows {
+    const CHOICES: [Rows; 3] = [(26, 6, 30), (24, 2, 26), (20, 0, 22)];
+    CHOICES.into_iter().find(|r| flyout_height(*r, devices, others) <= avail).unwrap_or(CHOICES[2])
+}
+
+/// Changes the settings all LBF tools share. They are read again first: LBF Hub or another tool may have changed them
+/// since this one was started.
+fn change_common(file: &Path, change: impl FnOnce(&mut CommonSettings)) -> std::io::Result<CommonSettings> {
+    let mut c: CommonSettings = cfg::load(file);
+    change(&mut c);
+    cfg::save(file, &c)?;
+    Ok(c)
+}
+
 impl App {
     fn fixed(&self) -> &Fixed {
         self.fixed.as_ref().expect("created")
     }
 
     fn tray_tip(&self) -> String {
-        let vol = audio::master().map(|(v, _)| pct(v)).unwrap_or(0);
+        let vol = Master::open().and_then(|m| m.get()).map(|(v, _)| pct(v)).unwrap_or(0);
         tr_args("tray-tip", &[("vol", Arg::Str(num(vol)))])
+    }
+
+    fn update_tip(&mut self) {
+        self.tip_at = Instant::now();
+        if let Some(t) = &self.tray {
+            t.update(None, Some(&self.tray_tip()));
+        }
+    }
+
+    fn notify(&self, text: &str) {
+        if let Some(t) = &self.tray {
+            t.notify(&tr("app-title"), text);
+        }
+    }
+
+    /// Shows the volume as it is now. False: the device is gone.
+    fn show_master(&self) -> bool {
+        let Some((v, m)) = self.master.as_ref().and_then(Master::get) else { return false };
+        let f = self.fixed();
+        if f.vol.slider_pos() != pct(v) {
+            f.vol.set_slider(pct(v));
+        }
+        if f.mute.checked() != m {
+            f.mute.set_checked(m);
+        }
+        self.volume_label(pct(v));
+        true
+    }
+
+    fn volume_label(&self, v: u32) {
+        let (l, text) = (&self.fixed().vol_label, format!("{}  {}%", tr("volume"), num(v)));
+        if l.text() != text {
+            l.set_text(&text);
+        }
     }
 
     /// Rebuilds the dynamic rows (devices and apps) from the current audio state.
@@ -220,19 +312,23 @@ impl App {
                 b.destroy();
             }
         }
-        if let Some((v, m)) = audio::master() {
-            let f = self.fixed();
-            f.vol.set_slider(pct(v));
-            f.mute.set_checked(m);
-            f.vol_label.set_text(&format!("{}  {}%", tr("volume"), num(pct(v))));
+        self.audio_key = audio::list_key();
+        self.master = Master::open();
+        let output = self.show_master();
+        let f = self.fixed();
+        f.vol.enable(output);
+        f.mute.enable(output);
+        if !output {
+            f.vol_label.set_text(&format!("{}  –", tr("volume")));
         }
         let mut devices = audio::output_devices();
         if self.dry {
-            // A second device, so that the per-app choice can be looked at on any PC.
-            devices.push(Device { id: "dry".into(), name: "Test output".into(), is_default: false });
+            // More devices, so that the per-app choice can be looked at on any PC.
+            devices.push(Device { id: "dry".into(), name: "Test output (USB)".into(), is_default: false });
+            devices.push(Device { id: "dry2".into(), name: "بلندگو (USB Audio)".into(), is_default: false });
         }
         for (i, d) in devices.into_iter().enumerate() {
-            let label = if d.is_default { format!("● {}", d.name) } else { format!("○ {}", d.name) };
+            let label = format!("{} {}", if d.is_default { '●' } else { '○' }, name_text(&d.name));
             let c = Ctl::button(w, ID_DEVICE_BASE + i as u16, &label);
             self.devices.push((d, c));
         }
@@ -240,7 +336,7 @@ impl App {
         let icon = if self.can_route && self.devices.len() > 1 { self.output_icon(w) } else { None };
         for (i, s) in audio::sessions(&tr("system-sounds")).into_iter().enumerate() {
             let name = if s.muted { format!("🔇 {}", s.name) } else { s.name.clone() };
-            let label = Ctl::label(w, ID_APP_LABEL_BASE + i as u16, &lbf_i18n::ltr(&name));
+            let label = Ctl::label(w, ID_APP_LABEL_BASE + i as u16, &name_text(&name));
             let slider = Ctl::slider(w, ID_APP_SLIDER_BASE + i as u16, 0, 100);
             slider.set_slider(pct(s.volume));
             let output = icon.filter(|_| !s.system).map(|icon| {
@@ -251,8 +347,24 @@ impl App {
             self.sessions.push(AppRow { session: s, label, slider, output, route: None });
         }
         self.refresh_routes(w);
-        if let Some(t) = &self.tray {
-            t.update(None, Some(&self.tray_tip()));
+        self.update_tip();
+    }
+
+    /// Once a second while the flyout is open: a headset was plugged in, a program started to play, the volume was changed
+    /// with the keyboard.
+    fn follow_audio(&mut self, w: Win) {
+        if self.audio_key != audio::list_key() {
+            self.refresh_audio(w);
+            self.place(w);
+            return;
+        }
+        self.show_master();
+        for r in &self.sessions {
+            if let Some((v, _)) = r.session.get()
+                && r.slider.slider_pos() != pct(v)
+            {
+                r.slider.set_slider(pct(v));
+            }
         }
     }
 
@@ -335,38 +447,58 @@ impl App {
         let device = (choice as usize).checked_sub(MENU_ROUTE_BASE as usize + 1).and_then(|i| self.devices.get(i)).map(|(d, _)| d.id.clone());
         let failed = !self.dry && !audio::routing::set_output(pid, device.as_deref());
         self.refresh_audio(w);
-        self.relayout(w);
+        self.place(w);
         self.fixed().status.set_text(&if failed { tr("route-failed") } else { String::new() });
     }
 
-    /// Reads monitors on a worker thread (DDC/CI can take ~50 ms per display).
-    fn refresh_monitors(&self, w: Win) {
-        let ui = w.handle();
-        let builtin = tr("built-in-display");
-        std::thread::spawn(move || {
-            let _com = lbf_win::com::ComGuard::mta();
-            ui.post(MSG_MONITORS, display::all_monitors(&builtin));
-        });
+    fn worker(&mut self, w: Win) -> &Worker {
+        self.worker.get_or_insert_with(|| Worker::start(w.handle(), MSG_MONITORS, MSG_BRIGHT_FAILED, tr("built-in-display")))
     }
 
-    fn set_monitors(&mut self, w: Win, mons: Vec<Monitor>) {
-        for (_, l, s) in self.monitors.drain(..) {
-            l.destroy();
-            s.destroy();
+    /// Asks for the monitors (DDC/CI can take ~50 ms per display); they arrive as `MSG_MONITORS`.
+    fn refresh_monitors(&mut self, w: Win) {
+        self.bright_seq += 1;
+        let n = self.bright_seq;
+        self.worker(w).read(n);
+    }
+
+    fn send_brightness(&mut self, w: Win, i: usize, level: u32) {
+        let Some((m, _, _)) = self.monitors.get_mut(i) else { return };
+        m.level = level;
+        let key = m.key.clone();
+        self.bright_seq += 1;
+        if !self.dry {
+            self.worker(w).set(&key, level);
         }
-        for (i, m) in mons.into_iter().enumerate() {
-            let l = Ctl::label(w, ID_MON_LABEL_BASE + i as u16, &lbf_i18n::ltr(&m.name));
-            let s = Ctl::slider(w, ID_MON_SLIDER_BASE + i as u16, m.min as u16, m.max as u16);
-            s.set_slider(m.current);
-            self.monitors.push((m, l, s));
-        }
-        let f = self.fixed();
-        if self.monitors.is_empty() {
-            f.status.set_text(&tr("no-ddc"));
+    }
+
+    fn set_monitors(&mut self, w: Win, (seq, mons): Reading) {
+        self.monitors_read = Some(Instant::now());
+        let same = mons.len() == self.monitors.len() && mons.iter().zip(&self.monitors).all(|(a, (b, _, _))| a.key == b.key);
+        if same {
+            // Moved in the meantime: what the user chose counts, not what was read before.
+            if seq == self.bright_seq {
+                for (m, (old, _, s)) in mons.into_iter().zip(&mut self.monitors) {
+                    s.set_slider(m.level);
+                    *old = m;
+                }
+            }
         } else {
-            f.status.set_text("");
+            for (_, l, s) in self.monitors.drain(..) {
+                l.destroy();
+                s.destroy();
+            }
+            for (i, m) in mons.into_iter().enumerate() {
+                let l = Ctl::label(w, ID_MON_LABEL_BASE + i as u16, &name_text(&m.name));
+                let s = Ctl::slider(w, ID_MON_SLIDER_BASE + i as u16, 0, 100);
+                s.set_slider(m.level);
+                self.monitors.push((m, l, s));
+            }
         }
-        self.relayout(w);
+        self.fixed().status.set_text(&if self.monitors.is_empty() { tr("no-ddc") } else { String::new() });
+        if w.is_visible() {
+            self.place(w);
+        }
     }
 
     fn relayout(&mut self, w: Win) {
@@ -378,39 +510,47 @@ impl App {
     fn show(&mut self, w: Win) {
         self.refresh_audio(w);
         self.refresh_monitors(w);
-        // Position above the tray area (bottom-right of the work area), like Windows flyouts.
         let (cx, cy) = window::cursor_pos();
-        let area = window::work_area_at(cx, cy);
-        let (fw, fh) = (w.s(360), self.wanted_height(w));
-        let x = if lbf_i18n::is_rtl() { area.x + w.s(12) } else { area.right() - fw - w.s(12) };
-        w.set_bounds(Rect::new(x, area.bottom() - fh - w.s(12), fw, fh));
-        self.relayout(w);
+        self.area = window::work_area_at(cx, cy);
+        self.place(w);
         w.set_visible(true);
         w.activate();
+        w.set_timer(TIMER_WATCH, 1000);
         // No initial focus: a focused trackbar paints a light focus box in dark mode.
     }
 
-    fn wanted_height(&self, w: Win) -> i32 {
-        let rows = 4 + self.devices.len() + self.sessions.len() + self.monitors.len().max(1) + 2;
-        w.s(44 + rows as i32 * 34).min(w.s(760))
+    /// Above the tray area (bottom-right of the screen it was opened on), like Windows flyouts, as high as its rows need.
+    fn place(&mut self, w: Win) {
+        let area = self.area;
+        let avail = (area.h - w.s(24)) * 96 / w.dpi() as i32;
+        let (devices, others) = (self.devices.len() as i32, (self.sessions.len() + self.monitors.len()) as i32);
+        self.rows = rows_for(devices, others, avail);
+        let (fw, fh) = (w.s(360), w.s(flyout_height(self.rows, devices, others).min(avail)));
+        let x = if lbf_i18n::is_rtl() { area.x + w.s(12) } else { area.right() - fw - w.s(12) };
+        w.set_bounds(Rect::new(x, area.bottom() - fh - w.s(12), fw, fh));
+        self.relayout(w);
     }
 
     fn do_layout(&mut self, w: Win, client: Rect) {
         let Some(fx) = &self.fixed else { return };
-        let mut f = Flow::new(client, w.dpi(), 12, 6);
-        let lh = f.s(26);
+        let (row, gap, button) = self.rows;
+        let mut f = Flow::new(client, w.dpi(), 12, gap);
+        // Between controls side by side there is always the same space.
+        let side = f.s(6);
+        let lh = f.s(row);
         let full = f.remaining();
         f.place(&fx.vol_label, full, lh);
         f.newline();
         let mute_w = fx.mute.preferred_width() + f.s(10);
-        f.place(&fx.vol, full - mute_w - f.gap, lh);
+        f.place(&fx.vol, full - mute_w - side, lh);
+        f.x = f.right - mute_w;
         f.place(&fx.mute, mute_w, lh);
         f.newline();
         f.space(4);
         f.place(&fx.out_label, full, lh);
         f.newline();
         for (_, c) in &self.devices {
-            f.place(c, full, f.s(30));
+            f.place(c, full, f.s(button));
             f.newline();
         }
         f.space(4);
@@ -418,11 +558,13 @@ impl App {
         f.newline();
         let name_w = full * 45 / 100;
         // The sliders end at one line, whether or not a row has an output button.
-        let button_w = if self.sessions.iter().any(|r| r.output.is_some()) { f.s(30) + f.gap } else { 0 };
+        let button_w = if self.sessions.iter().any(|r| r.output.is_some()) { f.s(30) + side } else { 0 };
         for r in &self.sessions {
             f.place(&r.label, name_w, lh);
-            f.place(&r.slider, full - name_w - f.gap - button_w, lh);
+            f.x = f.left + name_w + side;
+            f.place(&r.slider, full - name_w - side - button_w, lh);
             if let Some(b) = &r.output {
+                f.x = f.right - f.s(30);
                 f.place(b, f.s(30), lh);
             }
             f.newline();
@@ -432,7 +574,8 @@ impl App {
         f.newline();
         for (_, l, s) in &self.monitors {
             f.place(l, name_w, lh);
-            f.place(s, full - name_w - f.gap, lh);
+            f.x = f.left + name_w + side;
+            f.place(s, full - name_w - side, lh);
             f.newline();
         }
         f.place(&fx.status, full, lh * 2);
@@ -484,80 +627,84 @@ impl App {
         if self.dry {
             eprintln!("lbfctl: keys registered; taken: {taken:?}");
         }
-        if !taken.is_empty()
-            && let Some(t) = &self.tray
-        {
-            t.notify(&tr("app-title"), &tr_args("keys-taken", &[("keys", Arg::from(taken.join(", ")))]));
+        if !taken.is_empty() {
+            self.notify(&tr_args("keys-taken", &[("keys", Arg::from(lbf_i18n::ltr(&taken.join(", "))))]));
         }
     }
 
     fn volume_key(&mut self, w: Win, delta: i32, toggle_mute: bool) {
-        let (cur, muted) = if self.dry { (self.dry_state.0, self.dry_state.1) } else { audio::master().map(|(v, m)| (pct(v), m)).unwrap_or((0, false)) };
+        // The default output of this moment, whatever the flyout shows.
+        let out = if self.dry { None } else { Master::open() };
+        let now = if self.dry { Some((self.dry_state.0, self.dry_state.1)) } else { out.as_ref().and_then(Master::get).map(|(v, m)| (pct(v), m)) };
+        let Some((cur, was_muted)) = now else {
+            osd::show(Kind::Device { name: tr("no-output") });
+            return;
+        };
         let (level, muted) =
-            if toggle_mute { (cur, !muted) } else { (step_volume(cur, delta, self.settings.volume_step), if delta > 0 { false } else { muted }) };
+            if toggle_mute { (cur, !was_muted) } else { (step_volume(cur, delta, self.settings.volume_step), if delta > 0 { false } else { was_muted }) };
         if self.dry {
             self.dry_state.0 = level;
             self.dry_state.1 = muted;
-        } else {
-            if !toggle_mute {
-                audio::set_master(level as f32 / 100.0);
-            }
-            if muted != audio::master().map(|(_, m)| m).unwrap_or(muted) {
-                audio::set_mute(muted);
+        }
+        if let Some(o) = &out {
+            let set = toggle_mute || o.set(level as f32 / 100.0);
+            let mute = muted == was_muted || o.set_mute(muted);
+            if !set || !mute {
+                osd::show(Kind::Device { name: tr("no-output") });
+                return;
             }
         }
         osd::show(Kind::Volume { level, muted });
         if w.is_visible() {
-            self.refresh_audio(w);
+            self.follow_audio(w);
         }
     }
 
     fn mic_key(&mut self) {
-        let muted = if self.dry {
+        let mic = if self.dry {
             self.dry_state.2 = !self.dry_state.2;
-            Some(self.dry_state.2)
+            if self.dry_state.2 { Mic::Muted } else { Mic::On }
         } else {
-            audio::mic_muted().map(|m| {
-                audio::set_mic_muted(!m);
-                !m
-            })
+            audio::toggle_mic()
         };
-        match muted {
-            Some(m) => osd::show(Kind::Mic { muted: m }),
-            None => osd::show(Kind::Device { name: tr("no-mic") }),
-        }
+        osd::show(match mic {
+            Mic::Muted => Kind::Mic { muted: true },
+            Mic::On => Kind::Mic { muted: false },
+            Mic::None => Kind::Device { name: tr("no-mic") },
+            Mic::Failed => Kind::Device { name: tr("mic-failed") },
+        });
     }
 
     fn brightness_key(&mut self, w: Win, delta: i32) {
-        if self.monitors.is_empty() {
-            // Not read yet (the flyout was never opened): read them, then step.
-            self.pending_bright = Some(delta);
-            self.refresh_monitors(w);
+        if self.pending_bright != 0 || self.monitors_read.is_none_or(|t| t.elapsed() > BRIGHTNESS_KNOWN_FOR) {
+            // Read the monitors first, then step from what they really show. Steps meanwhile add up.
+            if self.pending_bright == 0 {
+                self.refresh_monitors(w);
+            }
+            self.pending_bright += delta;
             return;
         }
-        let step = self.settings.brightness_step.max(1) as i32;
-        let mut shown = None;
-        for (m, _, s) in self.monitors.iter_mut() {
-            let next = (m.current as i32 + delta * step).clamp(m.min as i32, m.max as i32) as u32;
-            m.current = next;
-            s.set_slider(next);
-            shown.get_or_insert(next);
-            self.pending_brightness.retain(|(i, _)| *i != m.index);
-            self.pending_brightness.push((m.index, next));
+        self.step_brightness(w, delta);
+    }
+
+    fn step_brightness(&mut self, w: Win, steps: i32) {
+        let Some(shown) = self.monitors.first().map(|(m, _, _)| step_brightness(m.level, steps, self.settings.brightness_step)) else {
+            osd::show(Kind::Device { name: tr("no-brightness") });
+            return;
+        };
+        self.monitors_read = Some(Instant::now());
+        for i in 0..self.monitors.len() {
+            let next = step_brightness(self.monitors[i].0.level, steps, self.settings.brightness_step);
+            self.monitors[i].2.set_slider(next);
+            self.send_brightness(w, i, next);
         }
-        if self.dry {
-            self.pending_brightness.clear();
-        } else {
-            w.set_timer(TIMER_BRIGHTNESS, 60);
-        }
-        if let Some(level) = shown {
-            osd::show(Kind::Brightness { level });
-        }
+        osd::show(Kind::Brightness { level: shown });
     }
 
     fn next_output(&mut self, w: Win) {
         let devs = audio::output_devices();
         if devs.is_empty() {
+            osd::show(Kind::Device { name: tr("no-output") });
             return;
         }
         let cur = devs.iter().position(|d| d.is_default).unwrap_or(0);
@@ -566,10 +713,20 @@ impl App {
             osd::show(Kind::Device { name: tr("switch-failed") });
             return;
         }
-        osd::show(Kind::Device { name: next.name.clone() });
+        osd::show(Kind::Device { name: name_text(&next.name) });
         if w.is_visible() {
             self.refresh_audio(w);
-            self.relayout(w);
+            self.place(w);
+        }
+    }
+
+    fn change_common(&mut self, change: impl FnOnce(&mut CommonSettings)) {
+        match change_common(&self.paths.common_file, change) {
+            Ok(c) => {
+                self.common = c;
+                lbf_core::broadcast::settings_changed();
+            }
+            Err(e) => self.notify(&tr_args("save-failed", &[("error", Arg::from(e.to_string()))])),
         }
     }
 
@@ -623,32 +780,29 @@ impl App {
                 } else {
                     self.settings.shortcuts = !self.settings.shortcuts;
                 }
-                let _ = cfg::save(&self.paths.settings_file(), &self.settings);
+                if let Err(e) = cfg::save(&self.paths.settings_file(), &self.settings) {
+                    self.notify(&tr_args("save-failed", &[("error", Arg::from(e.to_string()))]));
+                }
                 self.register_keys(w);
             }
             MENU_LANG_SYS | MENU_LANG_EN | MENU_LANG_FA => {
-                self.common.language = match choice {
-                    MENU_LANG_EN => Some("en".into()),
-                    MENU_LANG_FA => Some("fa".into()),
-                    _ => None,
-                };
-                let _ = cfg::save(&self.paths.common_file, &self.common);
+                self.change_common(|c| {
+                    c.language = match choice {
+                        MENU_LANG_EN => Some("en".into()),
+                        MENU_LANG_FA => Some("fa".into()),
+                        _ => None,
+                    }
+                });
                 dialogs::message(None, &tr("restart-to-apply"), &tr("app-title"), Icon::Info);
             }
-            MENU_THEME_SYS | MENU_THEME_LIGHT | MENU_THEME_DARK => {
-                self.common.theme = match choice {
+            // The window follows by itself: the message about changed settings reaches it too.
+            MENU_THEME_SYS | MENU_THEME_LIGHT | MENU_THEME_DARK => self.change_common(|c| {
+                c.theme = match choice {
                     MENU_THEME_LIGHT => ThemePref::Light,
                     MENU_THEME_DARK => ThemePref::Dark,
                     _ => ThemePref::System,
-                };
-                let _ = cfg::save(&self.paths.common_file, &self.common);
-                lbf_ui::theme::init(self.common.theme);
-                w.retheme();
-                if w.is_visible() {
-                    self.refresh_audio(w);
-                    self.relayout(w);
                 }
-            }
+            }),
             MENU_ABOUT => {
                 let text = tr_args("about-text", &[("name", Arg::from(TOOL.name)), ("version", Arg::from(TOOL.version))]);
                 dialogs::message(None, &text, &tr("about"), Icon::Info);
@@ -693,31 +847,37 @@ impl Handler for App {
 
     fn on_slider(&mut self, w: Win, id: u16, pos: u32) {
         if id == ID_VOL {
-            audio::set_master(pos as f32 / 100.0);
-            self.fixed().vol_label.set_text(&format!("{}  {}%", tr("volume"), num(pos)));
+            if !self.dry && !self.master.as_ref().is_some_and(|m| m.set(pos as f32 / 100.0)) {
+                // The device is gone: show the one that is used now instead of changing its volume unasked.
+                self.refresh_audio(w);
+                self.place(w);
+                return;
+            }
+            self.volume_label(pos);
         } else if (ID_APP_SLIDER_BASE..ID_APP_LABEL_BASE).contains(&id) {
-            if let Some(r) = self.sessions.get((id - ID_APP_SLIDER_BASE) as usize) {
+            if let Some(r) = self.sessions.get((id - ID_APP_SLIDER_BASE) as usize)
+                && !self.dry
+            {
                 r.session.set_volume(pos as f32 / 100.0);
             }
-        } else if (ID_MON_SLIDER_BASE..ID_MON_LABEL_BASE).contains(&id)
-            && let Some((m, _, _)) = self.monitors.get((id - ID_MON_SLIDER_BASE) as usize)
-        {
-            self.pending_brightness.retain(|(i, _)| *i != m.index);
-            self.pending_brightness.push((m.index, pos));
-            w.set_timer(TIMER_BRIGHTNESS, 120);
+        } else if (ID_MON_SLIDER_BASE..ID_MON_LABEL_BASE).contains(&id) {
+            self.send_brightness(w, (id - ID_MON_SLIDER_BASE) as usize, pos);
         }
     }
 
     fn on_command(&mut self, w: Win, id: u16, _code: u16) {
         if id == ID_MUTE {
-            audio::set_mute(self.fixed().mute.checked());
+            let on = self.fixed().mute.checked();
+            if !self.dry && !self.master.as_ref().is_some_and(|m| m.set_mute(on)) {
+                self.refresh_audio(w);
+                self.place(w);
+            }
         } else if (ID_DEVICE_BASE..ID_APP_SLIDER_BASE).contains(&id) {
             if let Some((d, _)) = self.devices.get((id - ID_DEVICE_BASE) as usize) {
-                if !self.dry && !d.is_default && !audio::set_default_output(&d.id) {
-                    self.fixed().status.set_text(&tr("switch-failed"));
-                }
+                let failed = !self.dry && !d.is_default && !audio::set_default_output(&d.id);
+                self.fixed().status.set_text(&if failed { tr("switch-failed") } else { String::new() });
                 self.refresh_audio(w);
-                self.relayout(w);
+                self.place(w);
             }
         } else if id >= ID_APP_OUTPUT_BASE {
             self.choose_output(w, (id - ID_APP_OUTPUT_BASE) as usize);
@@ -728,15 +888,31 @@ impl Handler for App {
     }
 
     fn on_timer(&mut self, w: Win, id: usize) {
-        if id == TIMER_BRIGHTNESS {
-            w.kill_timer(id);
-            let pending = std::mem::take(&mut self.pending_brightness);
-            std::thread::spawn(move || {
-                let _com = lbf_win::com::ComGuard::mta();
-                for (index, value) in pending {
-                    display::set(index, value);
-                }
-            });
+        if id == TIMER_WATCH {
+            if !w.is_visible() {
+                w.kill_timer(id);
+            } else if !mouse_is_down() {
+                self.follow_audio(w);
+            }
+        }
+    }
+
+    fn on_message(&mut self, w: Win, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
+        if msg == WM_DISPLAYCHANGE {
+            // Other monitors, perhaps: the list is read again before it is used.
+            self.monitors_read = None;
+            if w.is_visible() {
+                self.refresh_monitors(w);
+            }
+        }
+        None
+    }
+
+    fn on_theme_changed(&mut self, w: Win) {
+        if w.is_visible() {
+            // The symbols on the output buttons have the colour of the text.
+            self.refresh_audio(w);
+            self.place(w);
         }
     }
 
@@ -746,15 +922,19 @@ impl Handler for App {
             self.settings = cfg::load(&self.paths.settings_file());
             self.register_keys(w);
         } else if msg == MSG_TRAY {
+            // For one click Windows sends both the mouse message and NIN_SELECT or WM_CONTEXTMENU: only the latter count.
             match (lparam.0 & 0xFFFF) as u32 {
-                0x0400 | 0x0401 | 0x0202 => {
+                0x0400 | 0x0401 => {
                     if w.is_visible() {
                         w.set_visible(false);
-                    } else {
+                    } else if self.hidden_at.take().is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
                         self.show(w);
                     }
+                    // Otherwise this very click has just closed the flyout by taking the focus away.
                 }
-                0x007B | 0x0205 => self.tray_menu(w),
+                0x007B => self.tray_menu(w),
+                // The pointer is on the icon: the volume in its text may be an old one.
+                0x0200 if self.tip_at.elapsed() > Duration::from_secs(1) => self.update_tip(),
                 _ => {}
             }
         } else if msg == MSG_ROUTES {
@@ -762,25 +942,25 @@ impl Handler for App {
             let routes = unsafe { lbf_ui::post::take::<Routes>(lparam) };
             self.set_routes(w, routes);
         } else if msg == MSG_MONITORS {
-            // SAFETY: MSG_MONITORS is only posted with Vec<Monitor>.
-            let mons = unsafe { lbf_ui::post::take::<Vec<Monitor>>(lparam) };
-            self.set_monitors(w, mons);
-            if let Some(d) = self.pending_bright.take()
-                && !self.monitors.is_empty()
-            {
-                self.brightness_key(w, d);
+            // SAFETY: MSG_MONITORS is only posted with a Reading.
+            let reading = unsafe { lbf_ui::post::take::<Reading>(lparam) };
+            self.set_monitors(w, reading);
+            let steps = std::mem::take(&mut self.pending_bright);
+            if steps != 0 {
+                self.step_brightness(w, steps);
             }
+        } else if msg == MSG_BRIGHT_FAILED {
+            // The slider shows what was not done: ask what is true, then say so.
+            self.monitors_read = None;
             if w.is_visible() {
-                let r = w.client_rect();
-                let (cx, cy) = window::cursor_pos();
-                let area = window::work_area_at(cx, cy);
-                let h = self.wanted_height(w);
-                let _ = r;
-                let wr =
-                    Rect::new(if lbf_i18n::is_rtl() { area.x + w.s(12) } else { area.right() - w.s(360) - w.s(12) }, area.bottom() - h - w.s(12), w.s(360), h);
-                w.set_bounds(wr);
+                self.refresh_monitors(w);
+                self.fixed().status.set_text(&tr("brightness-failed"));
+            } else {
+                osd::show(Kind::Device { name: tr("brightness-failed") });
             }
         } else if msg == self.taskbar_created {
+            // The old icon object goes first: dropping it later would remove the new icon.
+            self.tray = None;
             self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &self.tray_tip()));
         }
     }
@@ -803,7 +983,8 @@ impl Handler for App {
     }
 
     fn on_activate(&mut self, w: Win, active: bool) {
-        if !active && w.is_visible() {
+        if !active && w.is_visible() && !window::no_activate() {
+            self.hidden_at = Some(Instant::now());
             w.set_visible(false);
         }
     }
@@ -822,9 +1003,62 @@ impl Handler for App {
     }
 }
 
+/// One press of a brightness key, in percent.
+fn step_brightness(cur: u32, steps: i32, step: u32) -> u32 {
+    (cur as i32 + steps * step.clamp(1, 100) as i32).clamp(0, 100) as u32
+}
+
+/// A slider or button of ours is being dragged or held: rows must not be replaced under the pointer.
+fn mouse_is_down() -> bool {
+    let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: plain query about our own thread.
+    unsafe { GetGUIThreadInfo(windows::Win32::System::Threading::GetCurrentThreadId(), &mut gi).is_ok() && !gi.hwndCapture.is_invalid() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brightness_steps_stay_in_range() {
+        assert_eq!(step_brightness(50, 1, 10), 60);
+        assert_eq!(step_brightness(95, 1, 10), 100);
+        assert_eq!(step_brightness(5, -1, 10), 0);
+        assert_eq!(step_brightness(50, 3, 10), 80);
+        assert_eq!(step_brightness(50, -1, 0), 49);
+        assert_eq!(step_brightness(50, 1, u32::MAX), 100);
+    }
+
+    #[test]
+    fn volume_survives_the_way_through_windows() {
+        for v in 0..=100u32 {
+            assert_eq!(pct(v as f32 / 100.0), v);
+        }
+        // A hand-edited, absurd step.
+        assert_eq!(step_volume(50, 1, u32::MAX), 100);
+        assert_eq!(step_volume(50, -1, 1000), 0);
+    }
+
+    #[test]
+    fn rows_move_together_on_small_screens() {
+        // One device, two apps, one display on a normal screen.
+        assert_eq!(rows_for(1, 3, 900), (26, 6, 30));
+        // Three devices, 14 apps and two displays on a laptop with 150 %.
+        let r = rows_for(3, 16, 640);
+        assert!(flyout_height(r, 3, 16) <= 640, "{r:?}");
+        assert!(flyout_height((26, 6, 30), 3, 16) > 640);
+    }
+
+    #[test]
+    fn shared_settings_of_others_are_kept() {
+        let f = std::env::temp_dir().join(format!("lbf-controls-common-{}.toml", std::process::id()));
+        // Hub has set the language after this program was started.
+        cfg::save(&f, &CommonSettings { language: Some("fa".into()), theme: ThemePref::System }).unwrap();
+        let c = change_common(&f, |c| c.theme = ThemePref::Dark).unwrap();
+        assert_eq!(c, CommonSettings { language: Some("fa".into()), theme: ThemePref::Dark });
+        assert_eq!(cfg::load::<CommonSettings>(&f), c);
+        let _ = std::fs::remove_file(f);
+    }
 
     #[test]
     fn volume_steps_and_default_keys() {

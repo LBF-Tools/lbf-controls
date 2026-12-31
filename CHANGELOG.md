@@ -7,7 +7,23 @@
   worker thread, so the flyout opens as fast as before; an app with its own device is shown in the accent colour.
 - Apps playing on another output than the default one are listed too, and the volume slider covers all of an app's
   sessions.
-- `LBF_CONTROLS_DRY=1` also adds a pretend second output.
+- `LBF_CONTROLS_DRY=1` also adds pretend outputs.
+- Checked before the first release (2027-01-01), fixed:
+  - brightness went to a monitor by its place in a list: after plugging one in or out, another monitor could be changed;
+  - the volume slider changed the new default device when the one it showed had just been unplugged; the open flyout now
+    follows devices, apps and volumes that change elsewhere;
+  - the microphone key said "muted" also when Windows had refused, and left the ordinary default microphone on when calls use
+    another one;
+  - two brightness changes at once could finish in the wrong order; monitors that miss a question are asked twice, and one
+    that does not accept a value is reported;
+  - monitors that do not count from 0 to 100 got wrong steps and a wrong number on the display;
+  - brightness keys started from an old value after the slider, the laptop's own keys or the monitor's buttons were used;
+  - a volume key with the flyout open made its devices and apps disappear;
+  - a click on the tray icon opened the flyout and closed it again, its menu came twice, and the icon was lost when Explorer
+    restarted;
+  - changing the theme or language here undid what LBF Hub had changed meanwhile; settings that cannot be saved are reported;
+  - keys without an effect (no output device, no adjustable display) did nothing at all, now the display says why;
+  - many apps on a small screen pushed the brightness out of the flyout; names with brackets were garbled in Persian.
 
 ## 0.2.0 — unreleased
 

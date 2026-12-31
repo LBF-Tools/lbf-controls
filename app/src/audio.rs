@@ -32,6 +32,13 @@ pub struct Session {
 }
 
 impl Session {
+    /// Volume and mute now.
+    pub fn get(&self) -> Option<(f32, bool)> {
+        let c = self.volume_ctls.first()?;
+        // SAFETY: COM calls on a live interface.
+        unsafe { Some((c.GetMasterVolume().ok()?, c.GetMute().ok()?.as_bool())) }
+    }
+
     pub fn set_volume(&self, v: f32) {
         // SAFETY: COM call on a live interface.
         unsafe {
@@ -52,28 +59,95 @@ fn default_render() -> Option<IMMDevice> {
     unsafe { enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia).ok() }
 }
 
-/// The default microphone's volume control (communications role: what calls use).
-fn capture_volume() -> Option<IAudioEndpointVolume> {
-    // SAFETY: COM calls on documented interfaces.
-    unsafe { enumerator()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok() }
+/// The microphones programs use when nobody chose one: calls take the communications device, everything else the
+/// ordinary default. Mostly one and the same.
+fn default_mics() -> Vec<IAudioEndpointVolume> {
+    let Some(e) = enumerator() else { return vec![] };
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for role in [eCommunications, eConsole] {
+        // SAFETY: COM calls on documented interfaces.
+        unsafe {
+            let Ok(d) = e.GetDefaultAudioEndpoint(eCapture, role) else { continue };
+            let id = device_id(&d);
+            if !seen.contains(&id)
+                && let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            {
+                seen.push(id);
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
-/// Whether the default microphone is muted (None: no microphone).
-pub fn mic_muted() -> Option<bool> {
-    let v = capture_volume()?;
-    // SAFETY: COM call.
-    unsafe { v.GetMute().ok().map(|b| b.as_bool()) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mic {
+    None,
+    Muted,
+    On,
+    /// Windows refused: nobody may believe the microphone is off.
+    Failed,
 }
 
-pub fn set_mic_muted(mute: bool) -> bool {
-    let Some(v) = capture_volume() else { return false };
-    // SAFETY: COM call.
-    unsafe { v.SetMute(mute, std::ptr::null()).is_ok() }
+/// One press of the microphone key: as long as one microphone is on, it means "off".
+fn next_mic_mute(muted: &[bool]) -> bool {
+    !muted.iter().all(|m| *m)
 }
 
-fn endpoint_volume() -> Option<IAudioEndpointVolume> {
-    // SAFETY: COM activation of a documented interface.
-    unsafe { default_render()?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok() }
+/// Switches the default microphones off, or on again when all are off. The answer is read back from Windows.
+pub fn toggle_mic() -> Mic {
+    let mics = default_mics();
+    if mics.is_empty() {
+        return Mic::None;
+    }
+    // SAFETY: COM calls.
+    let state = || mics.iter().map(|v| unsafe { v.GetMute() }.map(|b| b.as_bool())).collect::<Result<Vec<bool>, _>>();
+    let Ok(before) = state() else { return Mic::Failed };
+    let mute = next_mic_mute(&before);
+    for v in &mics {
+        // SAFETY: COM call; checked below.
+        unsafe {
+            let _ = v.SetMute(mute, std::ptr::null());
+        }
+    }
+    match state() {
+        Ok(now) if now.iter().all(|m| *m == mute) => {
+            if mute {
+                Mic::Muted
+            } else {
+                Mic::On
+            }
+        }
+        _ => Mic::Failed,
+    }
+}
+
+/// The volume of one output. It stays with the device it was opened for, also when another one becomes the default.
+pub struct Master(IAudioEndpointVolume);
+
+impl Master {
+    pub fn open() -> Option<Master> {
+        // SAFETY: COM activation of a documented interface.
+        unsafe { default_render()?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok().map(Master) }
+    }
+
+    /// Volume (0..1) and mute.
+    pub fn get(&self) -> Option<(f32, bool)> {
+        // SAFETY: COM calls.
+        unsafe { Some((self.0.GetMasterVolumeLevelScalar().ok()?, self.0.GetMute().ok()?.as_bool())) }
+    }
+
+    /// Keeps the balance between the channels. False: the device is gone.
+    pub fn set(&self, level: f32) -> bool {
+        // SAFETY: COM call.
+        unsafe { self.0.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()).is_ok() }
+    }
+
+    pub fn set_mute(&self, mute: bool) -> bool {
+        // SAFETY: COM call.
+        unsafe { self.0.SetMute(mute, std::ptr::null()).is_ok() }
+    }
 }
 
 fn device_id(d: &IMMDevice) -> String {
@@ -93,31 +167,6 @@ fn device_id(d: &IMMDevice) -> String {
 fn device_name(d: &IMMDevice) -> String {
     // SAFETY: property store read; PROPVARIANT string converted by the windows crate.
     unsafe { d.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_Device_FriendlyName)).map(|v| v.to_string()).unwrap_or_default() }
-}
-
-/// Master volume (0..1) and mute of the default output.
-pub fn master() -> Option<(f32, bool)> {
-    let v = endpoint_volume()?;
-    // SAFETY: COM calls.
-    unsafe { Some((v.GetMasterVolumeLevelScalar().ok()?, v.GetMute().ok()?.as_bool())) }
-}
-
-pub fn set_master(level: f32) {
-    if let Some(v) = endpoint_volume() {
-        // SAFETY: COM call.
-        unsafe {
-            let _ = v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
-        }
-    }
-}
-
-pub fn set_mute(mute: bool) {
-    if let Some(v) = endpoint_volume() {
-        // SAFETY: COM call.
-        unsafe {
-            let _ = v.SetMute(mute, std::ptr::null());
-        }
-    }
 }
 
 /// Active output devices, default first-flagged.
@@ -157,6 +206,32 @@ fn process_name(pid: u32) -> String {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
     }
+}
+
+/// What the flyout lists: the outputs, which of them is the default, and the processes with a sound session. Cheap enough
+/// to compare once a second while the flyout is open.
+pub fn list_key() -> Vec<String> {
+    let mut key: Vec<String> = vec![default_render().map(|d| device_id(&d)).unwrap_or_default()];
+    let mut pids: Vec<u32> = Vec::new();
+    // SAFETY: COM enumeration on documented interfaces.
+    unsafe {
+        let Some(col) = enumerator().and_then(|e| e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()) else { return key };
+        for d in (0..col.GetCount().unwrap_or(0)).filter_map(|i| col.Item(i).ok()) {
+            key.push(device_id(&d));
+            let Ok(en) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).and_then(|m| m.GetSessionEnumerator()) else { continue };
+            for ctl in (0..en.GetCount().unwrap_or(0)).filter_map(|i| en.GetSession(i).ok()) {
+                if ctl.GetState().is_ok_and(|s| s != AudioSessionStateExpired)
+                    && let Ok(c2) = ctl.cast::<IAudioSessionControl2>()
+                {
+                    pids.push(c2.GetProcessId().unwrap_or(0));
+                }
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    key.extend(pids.iter().map(u32::to_string));
+    key
 }
 
 /// Audio sessions on every output, the default one first (one entry per app; its sessions are merged).
@@ -399,5 +474,27 @@ pub mod routing {
             assert_eq!(got.map(|s| s.to_lowercase()), Some(dev.id.to_lowercase()));
             assert_eq!(outputs_of(&[me]).unwrap(), [None]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_key_switches_every_default_microphone_off() {
+        assert!(next_mic_mute(&[false]));
+        assert!(!next_mic_mute(&[true]));
+        // Calls and other programs use different microphones, one is still on: the key means off.
+        assert!(next_mic_mute(&[true, false]));
+        assert!(next_mic_mute(&[false, true]));
+        assert!(!next_mic_mute(&[true, true]));
+    }
+
+    /// Reads only.
+    #[test]
+    fn list_key_is_stable() {
+        let _c = lbf_win::com::ComGuard::sta();
+        assert_eq!(list_key(), list_key());
     }
 }

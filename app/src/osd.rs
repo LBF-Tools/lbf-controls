@@ -57,6 +57,8 @@ pub fn show(k: Kind) {
     if hwnd.is_invalid() {
         return;
     }
+    // Names of devices are long: they get more room.
+    let width = if matches!(k, Kind::Device { .. }) { 380 } else { 260 };
     STATE.with(|s| *s.borrow_mut() = Some(State { kind: k, alpha: 240, shown_at: std::time::Instant::now() }));
     // Bottom centre of the monitor the pointer is on, above the taskbar.
     let (cx, cy) = lbf_ui::window::cursor_pos();
@@ -67,7 +69,7 @@ pub fn show(k: Kind) {
         let _ = SetWindowPos(hwnd, None, area.x + area.w / 2, area.y + area.h / 2, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER);
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
         let s = |v: i32| v * dpi / 96;
-        let r = Rect::new(area.x + (area.w - s(260)) / 2, area.bottom() - s(64) - s(48), s(260), s(64));
+        let r = Rect::new(area.x + (area.w - s(width)) / 2, area.bottom() - s(64) - s(48), s(width), s(64));
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 240, LWA_ALPHA);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(Some(hwnd), None, true);
