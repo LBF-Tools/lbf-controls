@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2027-01-01
 
 - Per-app output device: a speaker button per app when there are several outputs (undocumented
   `Windows.Media.Internal.AudioPolicyConfig`, both known interface versions, feature-detected). Routes are read on a
